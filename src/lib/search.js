@@ -106,7 +106,8 @@ const wordScore = (query, word) => {
     if (distance <= maxTypos) return Math.max(0.6, 0.85 - distance * 0.1);
   }
   // Partially typed word with a typo, e.g. "strwb" -> "strawberry"
-  if (query.length >= 4 && word.length > query.length) {
+  // Requires 5+ letters so short words like "cone" don't match "hone(y)"
+  if (query.length >= 5 && word.length > query.length) {
     if (editDistance(query, word.slice(0, query.length)) <= 1) return 0.65;
   }
   return 0;
@@ -177,6 +178,7 @@ const scoreEntry = (entry, parsed, rawText) => {
   let score = 0;
   let matched = 0;
   let missed = 0;
+  let wordsMatched = 0;
   const matchedNameWords = new Set();
 
   for (const word of parsed.words) {
@@ -186,6 +188,7 @@ const scoreEntry = (entry, parsed, rawText) => {
     if (best >= MIN_WORD_SCORE) {
       score += best * 2;
       matched++;
+      wordsMatched++;
       if (nameScore >= MIN_WORD_SCORE) {
         nameWords.forEach((w) => {
           if (wordScore(word, w) >= MIN_WORD_SCORE) matchedNameWords.add(w);
@@ -221,9 +224,6 @@ const scoreEntry = (entry, parsed, rawText) => {
     } else if (item.price === n) {
       score += 1;
       matched++;
-    } else if (item.unitsPerBox === n) {
-      score += 0.6;
-      matched++;
     } else {
       missed++;
     }
@@ -236,13 +236,26 @@ const scoreEntry = (entry, parsed, rawText) => {
   const compactQuery = collapseRepeats(rawText.replace(/\s+/g, ""));
   if (parsed.words.length > 1 && entry.compactName.includes(compactQuery)) score += 1;
 
-  return { score, matched, missed };
+  return { score, matched, missed, wordsMatched };
 };
+
+const sizeDistance = (entry, sizes) => {
+  let best = Infinity;
+  for (const wanted of sizes) {
+    for (const have of entry.sizesMl) {
+      if (have > 0 && wanted > 0) best = Math.min(best, Math.abs(Math.log(have / wanted)));
+    }
+  }
+  return best;
+};
+
+const formatSize = (ml) => (ml >= 1000 ? `${ml / 1000} L` : `${ml} ml`);
 
 /**
  * Ranked, typo-tolerant catalog search.
- * Returns { results, mode } where mode is "all" (no query), "exact" (every term matched)
- * or "closest" (best partial matches when nothing satisfied every term).
+ * Returns { results, mode, category, nearestSize? } where mode is:
+ * "all" (empty query), "hint" (only units/filler words typed), "exact" (every term matched),
+ * "closest" (best partial matches), "nearestSize" (no item in the requested size) or "none".
  */
 export const createCatalogSearch = (catalog) => {
   const index = buildIndex(catalog);
@@ -254,7 +267,8 @@ export const createCatalogSearch = (catalog) => {
       parsed.words.length + parsed.sizes.length + parsed.packs.length + parsed.numbers.length;
 
     if (termCount === 0) {
-      return { results: index.filter(inCategory).map((e) => e.item), mode: "all", category };
+      const mode = query.trim() ? "hint" : "all";
+      return { results: index.filter(inCategory).map((e) => e.item), mode, category };
     }
 
     const rawText = parsed.words.join(" ");
@@ -274,11 +288,35 @@ export const createCatalogSearch = (catalog) => {
       }
     }
 
+    // Name words outrank stray numbers, so "cone 1" shows cones before 1 L items
     const closest = scored
       .filter((s) => s.matched > 0)
-      .sort((a, b) => b.matched - a.matched || byScore(a, b))
+      .sort(
+        (a, b) => b.wordsMatched - a.wordsMatched || b.matched - a.matched || byScore(a, b)
+      )
       .slice(0, 20)
       .map((s) => s.entry.item);
-    return { results: closest, mode: closest.length ? "closest" : "none", category: "All" };
+    if (closest.length) return { results: closest, mode: "closest", category: "All" };
+
+    if (parsed.sizes.length) {
+      const withDistance = index
+        .map((entry) => ({ entry, distance: sizeDistance(entry, parsed.sizes) }))
+        .filter((d) => Number.isFinite(d.distance));
+      const minDistance = Math.min(...withDistance.map((d) => d.distance));
+      if (Number.isFinite(minDistance)) {
+        const nearest = withDistance
+          .filter((d) => d.distance - minDistance < 1e-9)
+          .map((d) => d.entry.item);
+        return {
+          results: nearest,
+          mode: "nearestSize",
+          category: "All",
+          requestedSize: formatSize(parsed.sizes[0]),
+          nearestSize: nearest[0]?.size,
+        };
+      }
+    }
+
+    return { results: [], mode: "none", category: "All" };
   };
 };
