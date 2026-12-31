@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from "react";
+import { useState, useMemo, useEffect } from "react";
 import {
   Search,
   Plus,
@@ -14,7 +14,9 @@ import {
   Check,
   IceCream,
   Package,
+  X,
 } from "lucide-react";
+import { createCatalogSearch } from "./lib/search.js";
 
 // =============================================================================
 // BUSINESS DETAILS (From GST REG-06: 37AKNPM1146J2ZV)
@@ -201,6 +203,7 @@ const MENU_CATALOG = [
 ];
 
 const CATEGORIES = ["All", ...Array.from(new Set(MENU_CATALOG.map((m) => m.category)))];
+const searchCatalog = createCatalogSearch(MENU_CATALOG);
 
 const formatINR = (num) => {
   const val = Number.isFinite(num) ? num : 0;
@@ -222,21 +225,119 @@ const getDefaultInvoiceNo = () => {
 
 const getTodayISO = () => new Date().toISOString().split("T")[0];
 
+const DRAFT_KEY = "a3_traders_billing_draft_v2";
+const DEFAULT_NOTES = "Thank you for your business! Goods once sold will not be taken back.";
+const PAYMENT_MODES = ["Credit", "Cash", "UPI"];
+const GST_RATES = [0, 5, 12, 18];
+const MAX_TEXT_LENGTH = 500;
+const MAX_QTY = 9999;
+const MENU_BY_ID = new Map(MENU_CATALOG.map((m) => [m.id, m]));
+
+const escapeHtml = (value) =>
+  String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+
+const escapeMultiline = (value) => escapeHtml(value).replace(/\r?\n/g, "<br/>");
+
+const makeCartLine = (item, unitType, qty = 1) => {
+  const isBox = unitType === "box" && item.unitsPerBox > 1;
+  return {
+    key: `${item.id}-${isBox ? "box" : "pc"}`,
+    id: item.id,
+    name: item.name,
+    size: item.size,
+    unitType: isBox ? "box" : "pc",
+    unitLabel: isBox
+      ? `Box (${item.unitsPerBox} Pcs)`
+      : item.unitsPerBox === 1
+      ? "Pack (1 Pc)"
+      : "Pc",
+    rate: isBox ? item.price * item.unitsPerBox : item.price,
+    qty,
+  };
+};
+
+const cleanText = (value) => (typeof value === "string" ? value.slice(0, MAX_TEXT_LENGTH) : "");
+
+// Rebuilds cart lines from the current menu so old prices or tampered values are never reused
+const cleanCart = (savedCart) => {
+  if (!Array.isArray(savedCart)) return [];
+  const lines = new Map();
+  for (const saved of savedCart) {
+    const item = MENU_BY_ID.get(saved?.id);
+    const qty = Math.floor(Number(saved?.qty));
+    if (!item || !Number.isFinite(qty) || qty < 1) continue;
+    const line = makeCartLine(item, saved.unitType === "box" ? "box" : "pc");
+    const existing = lines.get(line.key);
+    line.qty = Math.min(MAX_QTY, (existing?.qty ?? 0) + qty);
+    lines.set(line.key, line);
+  }
+  return [...lines.values()];
+};
+
+const loadDraft = () => {
+  const draft = {
+    vendorName: "",
+    vendorAddress: "",
+    vendorGstin: "",
+    vendorPhone: "",
+    cart: [],
+    gstRate: 5,
+    taxMode: "inclusive",
+    paymentMode: "Credit",
+    discountType: "percent",
+    discountValue: 20,
+    notes: DEFAULT_NOTES,
+  };
+  try {
+    const parsed = JSON.parse(localStorage.getItem(DRAFT_KEY) || "null");
+    if (!parsed || typeof parsed !== "object") return draft;
+    draft.vendorName = cleanText(parsed.vendorName);
+    draft.vendorAddress = cleanText(parsed.vendorAddress);
+    draft.vendorGstin = cleanText(parsed.vendorGstin);
+    draft.vendorPhone = cleanText(parsed.vendorPhone);
+    draft.cart = cleanCart(parsed.cart);
+    if (GST_RATES.includes(parsed.gstRate)) draft.gstRate = parsed.gstRate;
+    if (parsed.taxMode === "inclusive" || parsed.taxMode === "exclusive") {
+      draft.taxMode = parsed.taxMode;
+    }
+    if (PAYMENT_MODES.includes(parsed.paymentMode)) draft.paymentMode = parsed.paymentMode;
+    if (parsed.discountType === "percent" || parsed.discountType === "flat") {
+      draft.discountType = parsed.discountType;
+    }
+    const discount = Number(parsed.discountValue);
+    if (parsed.discountValue !== "" && Number.isFinite(discount) && discount >= 0) {
+      draft.discountValue =
+        draft.discountType === "percent" ? Math.min(100, discount) : discount;
+    }
+    if (typeof parsed.notes === "string") draft.notes = cleanText(parsed.notes);
+  } catch {
+    // Ignore unreadable drafts and start fresh
+  }
+  return draft;
+};
+
 export default function App() {
-  const [vendorName, setVendorName] = useState("");
-  const [vendorAddress, setVendorAddress] = useState("");
-  const [vendorGstin, setVendorGstin] = useState("");
-  const [vendorPhone, setVendorPhone] = useState("");
+  // Read the saved draft during initial render so the auto-save can never overwrite it first
+  const [draft] = useState(loadDraft);
+  const [vendorName, setVendorName] = useState(draft.vendorName);
+  const [vendorAddress, setVendorAddress] = useState(draft.vendorAddress);
+  const [vendorGstin, setVendorGstin] = useState(draft.vendorGstin);
+  const [vendorPhone, setVendorPhone] = useState(draft.vendorPhone);
   const [invoiceNo, setInvoiceNo] = useState(getDefaultInvoiceNo);
   const [invoiceDate, setInvoiceDate] = useState(getTodayISO);
-  const [gstRate, setGstRate] = useState(5);
-  const [taxMode, setTaxMode] = useState("inclusive"); // "inclusive" (Distribly style) | "exclusive"
-  const [paymentMode, setPaymentMode] = useState("Credit");
-  const [discountType, setDiscountType] = useState("percent");
-  const [discountValue, setDiscountValue] = useState(20);
-  const [notes, setNotes] = useState("Thank you for your business! Goods once sold will not be taken back.");
+  const [gstRate, setGstRate] = useState(draft.gstRate);
+  const [taxMode, setTaxMode] = useState(draft.taxMode); // "inclusive" (Distribly style) | "exclusive"
+  const [paymentMode, setPaymentMode] = useState(draft.paymentMode);
+  const [discountType, setDiscountType] = useState(draft.discountType);
+  const [discountValue, setDiscountValue] = useState(draft.discountValue);
+  const [notes, setNotes] = useState(draft.notes);
 
-  const [cart, setCart] = useState([]);
+  const [cart, setCart] = useState(draft.cart);
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedCategory, setSelectedCategory] = useState("All");
   const [mobileTab, setMobileTab] = useState("menu"); // "menu" | "bill"
@@ -248,36 +349,11 @@ export default function App() {
     setTimeout(() => setToast(""), 2400);
   };
 
-  // Load saved draft on mount
-  useEffect(() => {
-    try {
-      const saved = localStorage.getItem("a3_traders_billing_draft_v2");
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (parsed.vendorName) setVendorName(parsed.vendorName);
-        if (parsed.vendorAddress) setVendorAddress(parsed.vendorAddress);
-        if (parsed.vendorGstin) setVendorGstin(parsed.vendorGstin);
-        if (parsed.vendorPhone) setVendorPhone(parsed.vendorPhone);
-        if (Array.isArray(parsed.cart)) setCart(parsed.cart);
-        if (typeof parsed.gstRate === "number") setGstRate(parsed.gstRate);
-        if (parsed.taxMode === "inclusive" || parsed.taxMode === "exclusive") {
-          setTaxMode(parsed.taxMode);
-        }
-        if (parsed.paymentMode) setPaymentMode(parsed.paymentMode);
-        if (parsed.discountType) setDiscountType(parsed.discountType);
-        if (parsed.discountValue !== undefined) setDiscountValue(parsed.discountValue);
-        if (parsed.notes) setNotes(parsed.notes);
-      }
-    } catch {
-      // Ignore malformed localStorage draft
-    }
-  }, []);
-
   // Persist draft automatically
   useEffect(() => {
     try {
       localStorage.setItem(
-        "a3_traders_billing_draft_v2",
+        DRAFT_KEY,
         JSON.stringify({
           vendorName,
           vendorAddress,
@@ -316,35 +392,17 @@ export default function App() {
   };
 
   const addToCart = (item, unitType = "pc") => {
-    const isBox = unitType === "box" && item.unitsPerBox && item.unitsPerBox > 1;
-    const key = `${item.id}-${isBox ? "box" : "pc"}`;
-    const rate = isBox ? item.price * item.unitsPerBox : item.price;
-    const unitLabel = isBox
-      ? `Box (${item.unitsPerBox} Pcs)`
-      : item.unitsPerBox === 1
-      ? "Pack (1 Pc)"
-      : "Pc";
+    const line = makeCartLine(item, unitType);
+    const isBox = line.unitType === "box";
 
     setCart((prev) => {
-      const idx = prev.findIndex((c) => c.key === key);
+      const idx = prev.findIndex((c) => c.key === line.key);
       if (idx >= 0) {
         const next = [...prev];
-        next[idx] = { ...next[idx], qty: next[idx].qty + 1 };
+        next[idx] = { ...next[idx], qty: Math.min(MAX_QTY, next[idx].qty + 1) };
         return next;
       }
-      return [
-        ...prev,
-        {
-          key,
-          id: item.id,
-          name: item.name,
-          size: item.size,
-          unitType: isBox ? "box" : "pc",
-          unitLabel,
-          rate,
-          qty: 1,
-        },
-      ];
+      return [...prev, line];
     });
     showToast(`Added ${item.name} (${isBox ? "Box" : "Pc"})`);
   };
@@ -374,47 +432,44 @@ export default function App() {
     setTaxMode("inclusive");
     setGstRate(5);
     setPaymentMode("Credit");
+    setNotes(DEFAULT_NOTES);
     try {
-      localStorage.removeItem("a3_traders_billing_draft_v2");
+      localStorage.removeItem(DRAFT_KEY);
     } catch {
       // Ignore storage errors
     }
     showToast("Bill cleared");
   };
 
-  // Multi-token search across name, category, size (with/without spaces), price, and pack size
-  const filteredMenu = useMemo(() => {
-    const tokens = searchQuery
-      .toLowerCase()
-      .replace(/ml|ltr|litres|liters/g, (m) => ` ${m}`)
-      .split(/\s+/)
-      .map((t) => t.trim())
-      .filter(Boolean);
-
-    return MENU_CATALOG.filter((item) => {
-      if (selectedCategory !== "All" && item.category !== selectedCategory) {
-        return false;
-      }
-      if (tokens.length === 0) return true;
-
-      const compactSize = item.size.toLowerCase().replace(/\s+/g, "");
-      const haystack = [
-        item.name,
-        item.category,
-        item.size,
-        compactSize,
-        String(item.price),
-        item.unitsPerBox ? `${item.unitsPerBox} pcs box` : "",
-      ]
-        .join(" ")
-        .toLowerCase();
-
-      return tokens.every((token) => {
-        const cleanToken = token.replace(/\s+/g, "");
-        return haystack.includes(token) || haystack.includes(cleanToken);
-      });
-    });
-  }, [searchQuery, selectedCategory]);
+  // Typo-tolerant, ranked search across name, category, size, price and pack size
+  const searchResult = useMemo(
+    () => searchCatalog(searchQuery, selectedCategory),
+    [searchQuery, selectedCategory]
+  );
+  const filteredMenu = searchResult.results;
+  const trimmedQuery = searchQuery.trim();
+  const switchedToAll = selectedCategory !== "All" && searchResult.category === "All";
+  const searchNotice = (() => {
+    switch (searchResult.mode) {
+      case "hint":
+        return "Type an item name or size, e.g. \"vanilla 100 ml\".";
+      case "closest":
+        return `No exact match for "${trimmedQuery}". Showing closest items${
+          switchedToAll ? ` from all categories, not just ${selectedCategory}` : ""
+        }.`;
+      case "nearestSize":
+        return `No ${searchResult.requestedSize} items. Showing the nearest size (${searchResult.nearestSize}).`;
+      case "none":
+        return `No items match "${trimmedQuery}".`;
+      case "exact":
+        return switchedToAll
+          ? `No match in ${selectedCategory}. Showing results from all categories.`
+          : "";
+      default:
+        return "";
+    }
+  })();
+  const isWarningNotice = searchNotice !== "" && searchResult.mode !== "hint";
 
   // Totals calculation (Supports Distribly-style GST-Inclusive & Exclusive)
   const totals = useMemo(() => {
@@ -513,7 +568,7 @@ export default function App() {
         (item, idx) => `
         <tr>
           <td style="border:1px solid #cbd5e1;padding:5px;text-align:center;">${idx + 1}</td>
-          <td style="border:1px solid #cbd5e1;padding:5px;"><strong>${item.name}</strong> ${item.size} - ₹${item.rate.toFixed(0)}/-<br/><span style="font-size:10px;color:#475569;">${item.unitLabel}</span></td>
+          <td style="border:1px solid #cbd5e1;padding:5px;"><strong>${escapeHtml(item.name)}</strong> ${escapeHtml(item.size)} - ₹${item.rate.toFixed(0)}/-<br/><span style="font-size:10px;color:#475569;">${escapeHtml(item.unitLabel)}</span></td>
           <td style="border:1px solid #cbd5e1;padding:5px;text-align:center;">${BUSINESS.hsnDefault}</td>
           <td style="border:1px solid #cbd5e1;padding:5px;text-align:center;font-weight:bold;">${item.qty}</td>
           <td style="border:1px solid #cbd5e1;padding:5px;text-align:center;">${item.unitType === "box" ? "Box" : "Pc"}</td>
@@ -533,7 +588,7 @@ export default function App() {
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <title>Invoice ${invoiceNo} - ${BUSINESS.tradeName}</title>
+  <title>Invoice ${escapeHtml(invoiceNo)} - ${BUSINESS.tradeName}</title>
   <style>
     body { font-family: Arial, Helvetica, sans-serif; color: #0f172a; margin: 0; padding: 14px; background: #fff; }
     .box { max-width: 900px; margin: 0 auto; border: 1.5px solid #0f172a; padding: 16px; }
@@ -559,26 +614,26 @@ export default function App() {
       <div style="text-align:right;">
         <div style="font-size:15px;font-weight:800;color:#0f172a;">TAX INVOICE</div>
         <div style="font-size:10px;color:#475569;">Original for Recipient</div>
-        <div style="font-size:12px;margin-top:5px;"><strong>INVOICE NO:</strong> ${invoiceNo}</div>
-        <div style="font-size:12px;"><strong>DATED:</strong> ${invoiceDate}</div>
-        <div style="font-size:11px;"><strong>MODE:</strong> ${paymentMode} &nbsp;|&nbsp; <strong>SUPPLY:</strong> ${BUSINESS.state}</div>
+        <div style="font-size:12px;margin-top:5px;"><strong>INVOICE NO:</strong> ${escapeHtml(invoiceNo)}</div>
+        <div style="font-size:12px;"><strong>DATED:</strong> ${escapeHtml(invoiceDate)}</div>
+        <div style="font-size:11px;"><strong>MODE:</strong> ${escapeHtml(paymentMode)} &nbsp;|&nbsp; <strong>SUPPLY:</strong> ${BUSINESS.state}</div>
       </div>
     </div>
 
     <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:8px;">
       <div style="background:#f8fafc;border:1px solid #cbd5e1;padding:8px;border-radius:4px;font-size:11.5px;">
         <div style="font-size:10px;font-weight:bold;color:#475569;text-transform:uppercase;">Billed To</div>
-        <div style="font-size:13px;font-weight:bold;margin-top:2px;">${vendorName || "Walk-in Vendor / Customer"}</div>
-        ${vendorAddress ? `<div style="margin-top:2px;">${vendorAddress}</div>` : ""}
+        <div style="font-size:13px;font-weight:bold;margin-top:2px;">${escapeHtml(vendorName) || "Walk-in Vendor / Customer"}</div>
+        ${vendorAddress ? `<div style="margin-top:2px;">${escapeMultiline(vendorAddress)}</div>` : ""}
         <div style="margin-top:2px;">
-          <strong>GSTIN/UIN:</strong> ${vendorGstin || "Unregistered"}<br/>
-          ${vendorPhone ? `<strong>Ph:</strong> ${vendorPhone}` : ""}
+          <strong>GSTIN/UIN:</strong> ${escapeHtml(vendorGstin) || "Unregistered"}<br/>
+          ${vendorPhone ? `<strong>Ph:</strong> ${escapeHtml(vendorPhone)}` : ""}
         </div>
       </div>
       <div style="background:#f8fafc;border:1px solid #cbd5e1;padding:8px;border-radius:4px;font-size:11.5px;">
         <div style="font-size:10px;font-weight:bold;color:#475569;text-transform:uppercase;">Shipped To</div>
-        <div style="font-size:13px;font-weight:bold;margin-top:2px;">${vendorName || "Walk-in Vendor / Customer"}</div>
-        ${vendorAddress ? `<div style="margin-top:2px;">${vendorAddress}</div>` : ""}
+        <div style="font-size:13px;font-weight:bold;margin-top:2px;">${escapeHtml(vendorName) || "Walk-in Vendor / Customer"}</div>
+        ${vendorAddress ? `<div style="margin-top:2px;">${escapeMultiline(vendorAddress)}</div>` : ""}
         <div style="margin-top:2px;"><strong>State:</strong> ${BUSINESS.state}</div>
       </div>
     </div>
@@ -626,7 +681,7 @@ export default function App() {
       <div class="totals-row grand"><span>Grand Total:</span><span>${formatINR(totals.grandTotal)}</span></div>
     </div>
 
-    ${notes ? `<div style="margin-top:12px;font-size:11px;border-top:1px dashed #94a3b8;padding-top:6px;"><strong>Notes:</strong> ${notes}</div>` : ""}
+    ${notes ? `<div style="margin-top:12px;font-size:11px;border-top:1px dashed #94a3b8;padding-top:6px;"><strong>Notes:</strong> ${escapeMultiline(notes)}</div>` : ""}
     <div style="display:flex;justify-content:space-between;margin-top:28px;font-size:11px;">
       <div>Receiver's Signature</div>
       <div style="text-align:right;"><strong>For ${BUSINESS.tradeName}</strong><br/><br/>Authorised Signatory</div>
@@ -745,13 +800,55 @@ export default function App() {
             <div className="relative">
               <Search className="w-5 h-5 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
               <input
-                type="text"
+                type="search"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search item (e.g. Vanilla, 35ml, Cone, Kulfi)..."
-                className="w-full pl-11 pr-4 py-3 rounded-xl border-2 border-slate-200 focus:border-amber-500 focus:outline-none text-base font-medium"
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") setSearchQuery("");
+                }}
+                placeholder="Search item (e.g. Vanila 30 ml, 4l mango, cone)..."
+                aria-label="Search menu items"
+                autoComplete="off"
+                spellCheck={false}
+                className="w-full pl-11 pr-11 py-3 rounded-xl border-2 border-slate-200 focus:border-amber-500 focus:outline-none text-base font-medium [&::-webkit-search-cancel-button]:hidden"
               />
+              {searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => setSearchQuery("")}
+                  aria-label="Clear search"
+                  className="absolute right-2 top-1/2 -translate-y-1/2 w-8 h-8 rounded-lg flex items-center justify-center text-slate-500 hover:bg-slate-100"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              )}
             </div>
+
+            {trimmedQuery && (
+              <div
+                role="status"
+                aria-live="polite"
+                className={`flex items-center justify-between gap-2 text-xs font-semibold ${
+                  isWarningNotice
+                    ? "rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-amber-900"
+                    : "text-slate-500"
+                }`}
+              >
+                <span>
+                  {searchNotice ||
+                    `${filteredMenu.length} ${filteredMenu.length === 1 ? "item" : "items"} found`}
+                </span>
+                {switchedToAll && searchResult.mode !== "none" && (
+                  <button
+                    type="button"
+                    onClick={() => setSelectedCategory("All")}
+                    className="shrink-0 rounded-lg bg-amber-200 px-2 py-1 font-bold text-amber-950 hover:bg-amber-300"
+                  >
+                    Switch to All
+                  </button>
+                )}
+              </div>
+            )}
 
             <div className="flex gap-2 overflow-x-auto pb-1 no-scrollbar">
               {CATEGORIES.map((cat) => (
