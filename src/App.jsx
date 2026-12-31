@@ -14,7 +14,9 @@ import {
   Check,
   IceCream,
   Package,
+  X,
 } from "lucide-react";
+import { createCatalogSearch } from "./lib/search.js";
 
 // =============================================================================
 // BUSINESS DETAILS (From GST REG-06: 37AKNPM1146J2ZV)
@@ -201,6 +203,7 @@ const MENU_CATALOG = [
 ];
 
 const CATEGORIES = ["All", ...Array.from(new Set(MENU_CATALOG.map((m) => m.category)))];
+const searchCatalog = createCatalogSearch(MENU_CATALOG);
 
 const formatINR = (num) => {
   const val = Number.isFinite(num) ? num : 0;
@@ -382,39 +385,20 @@ export default function App() {
     showToast("Bill cleared");
   };
 
-  // Multi-token search across name, category, size (with/without spaces), price, and pack size
-  const filteredMenu = useMemo(() => {
-    const tokens = searchQuery
-      .toLowerCase()
-      .replace(/ml|ltr|litres|liters/g, (m) => ` ${m}`)
-      .split(/\s+/)
-      .map((t) => t.trim())
-      .filter(Boolean);
-
-    return MENU_CATALOG.filter((item) => {
-      if (selectedCategory !== "All" && item.category !== selectedCategory) {
-        return false;
-      }
-      if (tokens.length === 0) return true;
-
-      const compactSize = item.size.toLowerCase().replace(/\s+/g, "");
-      const haystack = [
-        item.name,
-        item.category,
-        item.size,
-        compactSize,
-        String(item.price),
-        item.unitsPerBox ? `${item.unitsPerBox} pcs box` : "",
-      ]
-        .join(" ")
-        .toLowerCase();
-
-      return tokens.every((token) => {
-        const cleanToken = token.replace(/\s+/g, "");
-        return haystack.includes(token) || haystack.includes(cleanToken);
-      });
-    });
-  }, [searchQuery, selectedCategory]);
+  // Typo-tolerant, ranked search across name, category, size, price and pack size
+  const searchResult = useMemo(
+    () => searchCatalog(searchQuery, selectedCategory),
+    [searchQuery, selectedCategory]
+  );
+  const filteredMenu = searchResult.results;
+  const searchNotice =
+    searchResult.mode === "closest"
+      ? `No exact match for "${searchQuery.trim()}". Showing closest items.`
+      : searchResult.mode === "exact" &&
+        selectedCategory !== "All" &&
+        searchResult.category === "All"
+      ? `No match in ${selectedCategory}. Showing results from all categories.`
+      : "";
 
   // Totals calculation (Supports Distribly-style GST-Inclusive & Exclusive)
   const totals = useMemo(() => {
@@ -745,13 +729,36 @@ export default function App() {
             <div className="relative">
               <Search className="w-5 h-5 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
               <input
-                type="text"
+                type="search"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search item (e.g. Vanilla, 35ml, Cone, Kulfi)..."
-                className="w-full pl-11 pr-4 py-3 rounded-xl border-2 border-slate-200 focus:border-amber-500 focus:outline-none text-base font-medium"
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") setSearchQuery("");
+                }}
+                placeholder="Search item (e.g. Vanila 30 ml, 4l mango, cone)..."
+                aria-label="Search menu items"
+                autoComplete="off"
+                spellCheck={false}
+                className="w-full pl-11 pr-11 py-3 rounded-xl border-2 border-slate-200 focus:border-amber-500 focus:outline-none text-base font-medium [&::-webkit-search-cancel-button]:hidden"
               />
+              {searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => setSearchQuery("")}
+                  aria-label="Clear search"
+                  className="absolute right-2 top-1/2 -translate-y-1/2 w-8 h-8 rounded-lg flex items-center justify-center text-slate-500 hover:bg-slate-100"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              )}
             </div>
+
+            {searchQuery.trim() && (
+              <p className="text-xs font-semibold text-slate-500" aria-live="polite">
+                {searchNotice ||
+                  `${filteredMenu.length} ${filteredMenu.length === 1 ? "item" : "items"} found`}
+              </p>
+            )}
 
             <div className="flex gap-2 overflow-x-auto pb-1 no-scrollbar">
               {CATEGORIES.map((cat) => (
